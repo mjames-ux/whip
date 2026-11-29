@@ -2,8 +2,11 @@
  * Whip - Step 3: Weekly Sunday Email Digest Sender (`send_weekly_digest.js`)
  *
  * Groups active rows in `newsletter_subscribers` by email address so a subscriber
- * following multiple MPs (e.g. Wes Streeting + James Cleverley) receives ONE
- * combined Sunday morning email covering all of their MPs, costing a single email send.
+ * following multiple MPs receives ONE combined Sunday morning email covering
+ * all of their MPs, costing a single email send.
+ *
+ * Includes `last_sent_week` idempotency protection so re-runs or duplicate triggers
+ * never send a second email for the same parliamentary week.
  */
 
 import 'dotenv/config';
@@ -63,15 +66,6 @@ function getMondayOfWeek(isoDate) {
     const diffToMonday = day === 0 ? -6 : 1 - day;
     d.setUTCDate(d.getUTCDate() + diffToMonday);
     return d.toISOString().slice(0, 10);
-}
-
-function getLondonTodayIso() {
-    return new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Europe/London',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-    }).format(new Date());
 }
 
 function formatShortPillDate(isoDate) {
@@ -237,12 +231,17 @@ function buildMpWeeklySection(mp, slug, weekDates, rows, unsubscribeToken) {
 function composeCombinedDigestEmail({ email, sections, weekRangeLabel, primaryUnsubscribeToken }) {
     const count = sections.length;
     let subject = '';
+    let preheader = '';
+
     if (count === 1) {
         subject = `What ${sections[0].mpName} did in Parliament (${weekRangeLabel})`;
+        preheader = `Plain-English weekly summary of ${sections[0].mpName}’s Commons debates, votes, and written questions (${weekRangeLabel}).`;
     } else if (count === 2) {
         subject = `Your Sunday Briefing: ${sections[0].mpName} & ${sections[1].mpName}`;
+        preheader = `Plain-English weekly roundup of what ${sections[0].mpName} and ${sections[1].mpName} did in Parliament (${weekRangeLabel}).`;
     } else {
         subject = `Your Sunday Briefing: ${sections[0].mpName}, ${sections[1].mpName} & ${count - 2} more ${count - 2 === 1 ? 'MP' : 'MPs'}`;
+        preheader = `Plain-English weekly roundup covering ${sections[0].mpName}, ${sections[1].mpName} and ${count - 2} more MPs (${weekRangeLabel}).`;
     }
 
     const unsubAllUrl = `${siteBaseUrl}/?unsubscribe_all=${encodeURIComponent(primaryUnsubscribeToken)}`;
@@ -255,6 +254,10 @@ function composeCombinedDigestEmail({ email, sections, weekRangeLabel, primaryUn
 <title>${escapeHtml(subject)}</title>
 </head>
 <body style="margin: 0; padding: 0; background-color: #FFFFFF; color: #111827; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
+    <div style="display: none; max-height: 0; overflow: hidden; mso-hide: all; font-size: 1px; line-height: 1px; color: #FFFFFF; opacity: 0;">
+        ${escapeHtml(preheader)}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+    </div>
+
     <div style="max-width: 600px; margin: 0 auto; padding: 32px 20px;">
         <header style="padding-bottom: 20px; border-bottom: 1px solid #E5E7EB;">
             <a href="${escapeHtml(siteBaseUrl)}" style="font-family: Georgia, 'Times New Roman', serif; font-size: 28px; font-weight: 700; color: #111827; text-decoration: none;">
@@ -332,7 +335,6 @@ async function main() {
     const mpById = new Map(mps.map(m => [Number(m.parliament_member_id), m]));
     const slugByMpId = buildMpSlugMap(mps);
 
-    // Determine the target week's sitting dates (most recent completed sitting week, or current week on Sun/Sat)
     const probeId = mps[0].parliament_member_id;
     const { data: recentDates } = await supabase
         .from('daily_briefings')
@@ -356,12 +358,11 @@ async function main() {
     const targetWeekDates = activeDates.filter(d => getMondayOfWeek(d) === targetMonday).sort();
     const weekRangeLabel = formatWeekRangeLabel(targetWeekDates);
 
-    console.log(`Target week: ${weekRangeLabel} (${targetWeekDates.join(', ')})`);
+    console.log(`Target week: ${weekRangeLabel} (week key: ${targetMonday})`);
 
-    // Load active subscribers
     let subQuery = supabase
         .from('newsletter_subscribers')
-        .select('email, parliament_member_id, unsubscribe_token')
+        .select('id, email, parliament_member_id, unsubscribe_token, last_sent_week')
         .eq('is_active', true);
 
     if (testRecipient) {
@@ -378,7 +379,7 @@ async function main() {
         return;
     }
 
-    // Group subscriptions by email address (1 email per reader, covering all subscribed MPs)
+    // Group unsent active subscriptions by email address
     const byEmail = new Map();
     const allSubscribedMpIds = new Set();
 
@@ -387,12 +388,17 @@ async function main() {
         const mpId = Number(row.parliament_member_id);
         if (!email || !mpId || !mpById.has(mpId)) continue;
 
+        // Skip rows already sent for this parliamentary week (unless running a TEST_EMAIL preview)
+        if (!testRecipient && row.last_sent_week === targetMonday) {
+            continue;
+        }
+
         if (!byEmail.has(email)) {
             byEmail.set(email, []);
         }
-        // Avoid duplicate MP entries for the same email
         if (!byEmail.get(email).some(item => item.mpId === mpId)) {
             byEmail.get(email).push({
+                rowId: row.id,
                 mpId,
                 unsubscribeToken: row.unsubscribe_token
             });
@@ -400,9 +406,13 @@ async function main() {
         }
     }
 
-    console.log(`Found ${subscribers.length} active MP subscriptions merged into ${byEmail.size} unique recipient emails.`);
+    if (byEmail.size === 0) {
+        console.log(`All active subscribers have already been sent the digest for week ${targetMonday}.`);
+        return;
+    }
 
-    // Fetch weekly briefings only for MPs that have at least one subscriber
+    console.log(`Preparing ${byEmail.size} unique recipient email(s) across ${allSubscribedMpIds.size} MP(s).`);
+
     const briefingsByMpId = new Map();
     const subscribedMpList = [...allSubscribedMpIds];
 
@@ -429,7 +439,6 @@ async function main() {
     let errorCount = 0;
 
     for (const [email, items] of byEmail.entries()) {
-        // Sort MPs alphabetically by short_name inside each subscriber's email
         const sortedItems = [...items].sort((a, b) => {
             const nameA = mpById.get(a.mpId)?.short_name || '';
             const nameB = mpById.get(b.mpId)?.short_name || '';
@@ -459,6 +468,16 @@ async function main() {
 
         try {
             await sendViaResend({ to: email, subject, html, text });
+
+            // Stamp last_sent_week so no duplicate can ever be sent for this week
+            const rowIds = sortedItems.map(item => item.rowId).filter(Boolean);
+            if (rowIds.length > 0) {
+                await supabase
+                    .from('newsletter_subscribers')
+                    .update({ last_sent_week: targetMonday })
+                    .in('id', rowIds);
+            }
+
             sentCount += 1;
             console.log(`Sent digest to ${email} (${sections.length} MP(s)).`);
         } catch (err) {

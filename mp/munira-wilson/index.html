@@ -1101,6 +1101,14 @@
             return weekdayShort === 'Sat' || weekdayShort === 'Sun';
         }
 
+        function isLondonMonday() {
+            const weekdayShort = new Intl.DateTimeFormat('en-GB', {
+                timeZone: 'Europe/London',
+                weekday: 'short'
+            }).format(new Date());
+            return weekdayShort === 'Mon';
+        }
+
         function selectCurrentWeekDates(activeDates, referenceTodayIso) {
             if (!Array.isArray(activeDates) || activeDates.length === 0) return [];
             const currentMonday = getMondayOfWeek(referenceTodayIso);
@@ -1130,7 +1138,7 @@
         }
 
         function getDefaultSelectedDate() {
-            if (isLondonWeekend() && state.weekPillDates.length > 0) {
+            if ((isLondonWeekend() || isLondonMonday()) && state.weekPillDates.length > 0) {
                 return 'WEEK';
             }
             if (state.activeDates.length > 0) {
@@ -1355,7 +1363,8 @@
                 ${dayOptions ? `<optgroup label="Past Days">${dayOptions}</optgroup>` : ''}
             `;
 
-            const matchesArchiveOption = Array.from(selectEl.options).some(
+            const isWeekSummarySelected = state.selectedDate === 'WEEK';
+            const matchesArchiveOption = !isWeekSummarySelected && Array.from(selectEl.options).some(
                 opt => opt.value && opt.value === state.selectedDate
             );
             selectEl.value = matchesArchiveOption ? state.selectedDate : '';
